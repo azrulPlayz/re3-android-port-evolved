@@ -537,6 +537,9 @@ bool LoadINISettings()
 	ReadIniIfExists("CustomPipesValues", "RimlightMult", &CustomPipes::RimlightMult);
 	ReadIniIfExists("CustomPipesValues", "LightmapMult", &CustomPipes::LightmapMult);
 	ReadIniIfExists("CustomPipesValues", "GlossMult", &CustomPipes::GlossMult);
+	ReadIniIfExists("CustomPipesValues", "LightmapEnable", &CustomPipes::LightmapEnable);
+	ReadIniIfExists("CustomPipesValues", "GlossEnable", &CustomPipes::GlossEnable);
+	ReadIniIfExists("CustomPipesValues", "RimlightEnable", &CustomPipes::RimlightEnable);
 #endif
 #ifdef NEW_RENDERER
 	ReadIniIfExists("Rendering", "NewRenderer", &gbNewRenderer);
@@ -639,6 +642,9 @@ void SaveINISettings()
 	StoreIni("CustomPipesValues", "RimlightMult", CustomPipes::RimlightMult);
 	StoreIni("CustomPipesValues", "LightmapMult", CustomPipes::LightmapMult);
 	StoreIni("CustomPipesValues", "GlossMult", CustomPipes::GlossMult);
+	StoreIni("CustomPipesValues", "LightmapEnable", CustomPipes::LightmapEnable);
+	StoreIni("CustomPipesValues", "GlossEnable", CustomPipes::GlossEnable);
+	StoreIni("CustomPipesValues", "RimlightEnable", CustomPipes::RimlightEnable);
 #endif
 #ifdef NEW_RENDERER
 	StoreIni("Rendering", "NewRenderer", gbNewRenderer);

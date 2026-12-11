@@ -21,6 +21,7 @@
 #endif
 
 #include "CdStream.h"
+#include "mobileassets.h"
 #include "MemoryMgr.h"
 #if defined ANDROID
 #include "logger/log.h"
@@ -202,6 +203,9 @@ void
 CdStreamInit(int32 numChannels)
 {
 	struct statvfs fsInfo;
+
+	// Android assets: create models/gta3.img from the mobile gta3_unc.img on first start
+	MobileAssets::PrepareModelsImg();
 
 	if((statvfs("models/gta3.img", &fsInfo)) < 0)
 	{
