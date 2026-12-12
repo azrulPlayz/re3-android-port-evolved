@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <dirent.h>
+#include <string>
+#include <ctype.h>
 
 #ifdef MOBILEASSETS_STANDALONE
 // used by the offline test tool
@@ -230,9 +233,77 @@ endsWithTxd(const char *name)
 	return e[0] == '.' && (e[1] == 't' || e[1] == 'T') && (e[2] == 'x' || e[2] == 'X') && (e[3] == 'd' || e[3] == 'D');
 }
 
+// lower case copy of the end of a string for suffix tests
+static bool
+endsWithNoCase(const char *s, const char *suffix)
+{
+	size_t ls = strlen(s), lx = strlen(suffix);
+	if(ls < lx) return false;
+	for(size_t i = 0; i < lx; i++)
+		if(tolower((unsigned char)s[ls - lx + i]) != tolower((unsigned char)suffix[i]))
+			return false;
+	return true;
+}
+
+// Converts loose mobile TXDs (fonts.txd, hud.txd, ...) found in a directory to the PC format, in place.
+// TXDs that are already in the PC format are left alone, so this is cheap on later starts.
+static void
+convertLooseTxds(const char *dir)
+{
+	DIR *d = opendir(dir);
+	if(d == NULL) return;
+	while(struct dirent *e = readdir(d)){
+		const char *name = e->d_name;
+		if(!endsWithNoCase(name, ".txd")) continue;
+		// per-GPU variants of the mobile textures are not used
+		if(endsWithNoCase(name, "_unc.txd") || endsWithNoCase(name, "_dxt.txd") ||
+		   endsWithNoCase(name, "_atc.txd") || endsWithNoCase(name, "_pvr.txd")) continue;
+
+		std::string path = std::string(dir) + "/" + name;
+		FILE *f = fopen(path.c_str(), "rb");
+		if(f == NULL) continue;
+
+		// cheap check: look at the platform id of the first texture only
+		uint8_t head[64];
+		size_t got = fread(head, 1, sizeof(head), f);
+		if(got < sizeof(head) || rd32(head) != ID_TEXDICTIONARY || rd32(head + 52) != MOBILE_PLATFORM_UNC){
+			fclose(f);
+			continue;
+		}
+
+		fseek(f, 0, SEEK_END);
+		long size = ftell(f);
+		fseek(f, 0, SEEK_SET);
+		std::vector<uint8_t> in((size_t)size), out;
+		bool readOk = size > 0 && fread(&in[0], 1, in.size(), f) == in.size();
+		fclose(f);
+		if(!readOk || !ConvertTxd(&in[0], in.size(), out)){
+			MA_LOG("Couldn't convert %s\n", path.c_str());
+			continue;
+		}
+
+		// write to a temporary file first so a half written file never replaces the original
+		std::string tmp = path + ".tmp";
+		FILE *o = fopen(tmp.c_str(), "wb");
+		if(o == NULL) continue;
+		bool wrote = fwrite(&out[0], 1, out.size(), o) == out.size();
+		fclose(o);
+		if(wrote && rename(tmp.c_str(), path.c_str()) == 0)
+			MA_LOG("Converted %s\n", path.c_str());
+		else
+			remove(tmp.c_str());
+	}
+	closedir(d);
+}
+
 bool
 PrepareModelsImg(void)
 {
+	// loose textures (fonts, hud, ...) first, the game needs them right after start up
+	static const char *dirs[] = { "models", "Models", "MODELS", "txd", "TXD", "Txd" };
+	for(size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+		convertLooseTxds(dirs[i]);
+
 	if(fileExists("models/gta3.img") && fileExists("models/gta3.dir"))
 		return true;
 
