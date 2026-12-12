@@ -8,6 +8,9 @@ long _dwOperatingSystemVersion;
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
+#if defined ANDROID
+#include <unistd.h>
+#endif
 #include <unordered_map>
 
 #include "common.h"
@@ -1398,10 +1401,24 @@ main(int argc, char *argv[])
      * Initialize the platform independent data.
      * This will in turn initialize the platform specific data...
      */
+#if defined ANDROID
+    // Diagnostics: send everything the game prints (debug(), assert messages, ...)
+    // to re3_stdout.txt in the game folder, unbuffered so the last line survives a crash.
+    if(StorageRootBuffer != nullptr) {
+        FILE *diagLog = freopen("re3_stdout.txt", "w", stdout);
+        if(diagLog != nullptr) {
+            setvbuf(stdout, NULL, _IONBF, 0);
+            dup2(fileno(stdout), fileno(stderr));
+        }
+        printf("[re3] main() started, game dir = %s\n", StorageRootBuffer);
+    }
+#endif
     if( RsEventHandler(rsINITIALIZE, nil) == rsEVENTERROR )
     {
+        printf("[re3] rsINITIALIZE failed, exiting\n");
         return FALSE;
     }
+    printf("[re3] rsINITIALIZE ok\n");
 
     for(i=1; i<argc; i++)
     {
@@ -1425,10 +1442,12 @@ main(int argc, char *argv[])
      */
     if( rsEVENTERROR == RsEventHandler(rsRWINITIALIZE, &openParams) )
     {
+        printf("[re3] rsRWINITIALIZE failed (renderer/window could not be created), exiting\n");
         RsEventHandler(rsTERMINATE, nil);
 
         return 0;
     }
+    printf("[re3] renderer initialised\n");
 
     psPostRWinit();
 
