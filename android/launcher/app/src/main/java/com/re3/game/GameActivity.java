@@ -23,6 +23,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 
 /**
  * Actividad principal del juego (única actividad -- ver AndroidManifest.xml).
@@ -69,22 +71,56 @@ public class GameActivity extends SDLActivity {
         return new File(Environment.getExternalStorageDirectory(), GAME_FOLDER_NAME);
     }
 
+    /** Diagnostic: appends a line to re3GTA/launcher_log.txt (silently does nothing if the folder isn't writable). */
+    private static void breadcrumb(String msg) {
+        try {
+            File dir = getGameDir();
+            dir.mkdirs();
+            FileOutputStream o = new FileOutputStream(new File(dir, "launcher_log.txt"), true);
+            o.write((System.currentTimeMillis() + " " + msg + "\n").getBytes("UTF-8"));
+            o.close();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void installCrashLogger() {
+        final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread thread, Throwable ex) {
+                try {
+                    StringWriter sw = new StringWriter();
+                    ex.printStackTrace(new PrintWriter(sw));
+                    breadcrumb("UNCAUGHT EXCEPTION in " + thread.getName() + ":\n" + sw.toString());
+                } catch (Throwable ignored) {
+                }
+                if (previous != null) previous.uncaughtException(thread, ex);
+            }
+        });
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        installCrashLogger();
         File gameDir = getGameDir();
+        breadcrumb("onCreate start, sdk=" + Build.VERSION.SDK_INT + ", dir=" + gameDir.getAbsolutePath());
         if (!gameDir.exists()) {
             gameDir.mkdirs();
         }
 
         super.onCreate(savedInstanceState);
+        breadcrumb("super.onCreate finished");
 
-        if (!hasFullStorageAccess()) {
+        boolean fullAccess = hasFullStorageAccess();
+        breadcrumb("hasFullStorageAccess=" + fullAccess);
+        if (!fullAccess) {
             requestFullStorageAccess();
             finish();
             return;
         }
 
         ensureGameControllerDb(gameDir);
+        breadcrumb("launcher setup finished, native game should start now");
 
         // Draw the game (and our touch controls) behind the camera cutout
         // consistently in landscape, instead of the system letterboxing
