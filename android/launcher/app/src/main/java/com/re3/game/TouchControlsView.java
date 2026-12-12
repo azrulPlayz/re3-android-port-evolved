@@ -13,10 +13,13 @@ import android.graphics.RectF;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.DisplayCutout;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
+
+import java.io.File;
 
 /**
  * On-screen virtual gamepad, drawn directly over the SDL surface.
@@ -66,6 +69,18 @@ public class TouchControlsView extends View {
     private static final int BTN_DPAD_DOWN = 13;
     private static final int BTN_DPAD_LEFT = 14;
     private static final int BTN_DPAD_RIGHT = 15;
+
+    // Virtual buttons that don't exist on a PS2 pad: they steer the car by pushing the left stick
+    // (the mobile version steers with on-screen arrows too).
+    private static final int BTN_STEER_LEFT = 16;
+    private static final int BTN_STEER_RIGHT = 17;
+    private static final float STEER_STRENGTH = 0.85f; // 1.0 = full lock
+
+    // Camera: true = mobile style swipe (the camera moves while the finger moves and stops when it stops),
+    // false = the old stick-like behaviour (keeps turning while the finger is held away from where it landed).
+    private static final boolean LOOK_SWIPE_MODE = true;
+    // Camera speed for swipe mode: stick units per (pixel / millisecond) of finger speed. Bigger = faster camera.
+    private static final float LOOK_SWIPE_GAIN = 1.0f;
 
     private static final int CONTEXT_MENU = 0;
     private static final int CONTEXT_ON_FOOT = 1;
@@ -131,6 +146,23 @@ public class TouchControlsView extends View {
     // the same time.
     private int menuMousePointerId = -1;
 
+    // Swipe-to-look state (see LOOK_SWIPE_MODE).
+    private float lookLastX, lookLastY, lookSmoothX, lookSmoothY;
+    private long lookLastTime;
+    private final Handler lookIdleHandler = new Handler(Looper.getMainLooper());
+    private final Runnable lookIdle = new Runnable() {
+        @Override
+        public void run() {
+            if (rightStick.pointerId != -1) {
+                lookSmoothX = 0f;
+                lookSmoothY = 0f;
+                rightStick.knob.set(rightStick.dragOrigin.x, rightStick.dragOrigin.y);
+                nativeSetStick(STICK_RIGHT, 0f, 0f);
+                invalidate();
+            }
+        }
+    };
+
     private final Button[] buttons = new Button[]{
             new Button(BTN_CIRCLE, "O"),
             new Button(BTN_CROSS, "X"),
@@ -148,6 +180,8 @@ public class TouchControlsView extends View {
             new Button(BTN_DPAD_DOWN, "↓"),
             new Button(BTN_DPAD_LEFT, "←"),
             new Button(BTN_DPAD_RIGHT, "→"),
+            new Button(BTN_STEER_LEFT, "←"),
+            new Button(BTN_STEER_RIGHT, "→"),
     };
 
     private int width, height;
@@ -224,27 +258,50 @@ public class TouchControlsView extends View {
     // No phone icon: GTA III has no cellphone mechanic (that's a VC thing).
     private final Bitmap icRun, icJump, icShoot, icEnterVehicle, icExitVehicle,
             icAim, icCamera, icAccelerate, icBrake, icHandbrake, icRadio, icHorn;
+    // Only available when the original button art is in <game folder>/es2 (null otherwise)
+    private final Bitmap icSteerLeft, icSteerRight;
 
     private Bitmap loadIcon(Context context, int resId) {
         return BitmapFactory.decodeResource(context.getResources(), resId);
+    }
+
+    /**
+     * The original mobile button art, read from the player's own game files at run time
+     * (<game folder>/es2/<name>.png). Returns null if the file isn't there.
+     */
+    private Bitmap loadGameArt(String name) {
+        try {
+            File f = new File(new File(GameActivity.getGameDir(), "es2"), name + ".png");
+            if (f.isFile()) return BitmapFactory.decodeFile(f.getAbsolutePath());
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** Original game art if present, otherwise the icon built into the app. */
+    private Bitmap loadIcon(Context context, int resId, String gameArtName) {
+        Bitmap art = loadGameArt(gameArtName);
+        return art != null ? art : loadIcon(context, resId);
     }
 
     public TouchControlsView(Context context) {
         super(context);
         setWillNotDraw(false);
 
-        icRun = loadIcon(context, R.drawable.ic_run);
-        icJump = loadIcon(context, R.drawable.ic_jump);
-        icShoot = loadIcon(context, R.drawable.ic_shoot);
-        icEnterVehicle = loadIcon(context, R.drawable.ic_enter_vehicle);
-        icExitVehicle = loadIcon(context, R.drawable.ic_exit_vehicle);
-        icAim = loadIcon(context, R.drawable.ic_aim);
-        icCamera = loadIcon(context, R.drawable.ic_camera);
-        icAccelerate = loadIcon(context, R.drawable.ic_accelerate);
-        icBrake = loadIcon(context, R.drawable.ic_brake);
-        icHandbrake = loadIcon(context, R.drawable.ic_handbrake);
+        icRun = loadIcon(context, R.drawable.ic_run, "run");
+        icJump = loadIcon(context, R.drawable.ic_jump, "jump");
+        icShoot = loadIcon(context, R.drawable.ic_shoot, "shoot");
+        icEnterVehicle = loadIcon(context, R.drawable.ic_enter_vehicle, "enterandexit");
+        icExitVehicle = loadIcon(context, R.drawable.ic_exit_vehicle, "enterandexit");
+        icAim = loadIcon(context, R.drawable.ic_aim, "lockon");
+        icCamera = loadIcon(context, R.drawable.ic_camera, "cam-toggle");
+        icAccelerate = loadIcon(context, R.drawable.ic_accelerate, "accelerate");
+        icBrake = loadIcon(context, R.drawable.ic_brake, "break");
+        icHandbrake = loadIcon(context, R.drawable.ic_handbrake, "handbreak");
         icRadio = loadIcon(context, R.drawable.ic_radio);
-        icHorn = loadIcon(context, R.drawable.ic_horn);
+        icHorn = loadIcon(context, R.drawable.ic_horn, "horn");
+        icSteerLeft = loadGameArt("left");
+        icSteerRight = loadGameArt("right");
 
         layoutPrefs = context.getSharedPreferences("touch_controls_layout", Context.MODE_PRIVATE);
 
@@ -392,7 +449,7 @@ public class TouchControlsView extends View {
         float w = width * 0.2f;
         float h = height * 0.09f;
         placeRect(BTN_CROSS, areaRight - w - width * 0.04f, areaBottom - h - height * 0.05f, areaRight - width * 0.04f, areaBottom - height * 0.05f);
-        b(BTN_CROSS).label = "SALTAR";
+        b(BTN_CROSS).label = "LEWATI";
     }
 
     /** Frontend menus are D-Pad + confirm/cancel + Start driven -- no mouse, no sticks. */
@@ -425,20 +482,20 @@ public class TouchControlsView extends View {
         placeRect(BTN_START, midX - baseRadius * 0.6f, areaTop + margin, midX + baseRadius * 0.6f, areaTop + margin + baseRadius * 0.5f);
 
         b(BTN_CROSS).label = "OK";
-        b(BTN_TRIANGLE).label = "ATRAS";
+        b(BTN_TRIANGLE).label = "KEMBALI";
     }
 
     private void layoutOnFoot(float margin, float baseRadius) {
         leftStick.visible = true;
         rightStick.visible = true;
 
-        b(BTN_CROSS).label = "CORRER";
+        b(BTN_CROSS).label = "LARI";
         b(BTN_CROSS).icon = icRun;
-        b(BTN_SQUARE).label = "SALTAR";
+        b(BTN_SQUARE).label = "LOMPAT";
         b(BTN_SQUARE).icon = icJump;
-        b(BTN_CIRCLE).label = "DISPARAR";
+        b(BTN_CIRCLE).label = "SERANG";
         b(BTN_CIRCLE).icon = icShoot;
-        b(BTN_TRIANGLE).label = "SUBIR";
+        b(BTN_TRIANGLE).label = "NAIK";
         b(BTN_TRIANGLE).icon = icEnterVehicle;
 
         // Face buttons, diamond above the right stick.
@@ -462,10 +519,13 @@ public class TouchControlsView extends View {
         placeCircle(BTN_R1, leftStick.center.x + shGap * 0.5f, rowY, shR);
         placeCircle(BTN_R2, leftStick.center.x + shGap * 1.5f, rowY, shR);
 
-        b(BTN_L1).label = "CAM"; // PED_CENTER_CAMERA_BEHIND_PLAYER, not a phone -- III has none
+        b(BTN_L1).label = "KAMERA"; // PED_CENTER_CAMERA_BEHIND_PLAYER, not a phone -- III has none
         b(BTN_L1).icon = icCamera;
-        b(BTN_R1).label = "APUNTAR";
+        b(BTN_R1).label = "BIDIK";
         b(BTN_R1).icon = icAim;
+        // On foot L2/R2 cycle the weapon (they used to keep the drive-by labels of the vehicle layout)
+        b(BTN_L2).label = "SENJATA\n←";
+        b(BTN_R2).label = "SENJATA\n→";
 
         // Look behind (R3 -- CPad::GetLookBehindForPed() reads RightShock,
         // the right stick click). BTN_R3 was never placed in ANY context at
@@ -475,7 +535,7 @@ public class TouchControlsView extends View {
         // CRunningScript::GetPadState) for their own custom prompts --
         // e.g. a yes/no choice -- would be just as stuck.
         placeCircle(BTN_R3, faceCx, faceCy - spread - btnR * 1.9f, shR);
-        b(BTN_R3).label = "MIRAR\nATRÁS";
+        b(BTN_R3).label = "LIHAT\nBELAKANG";
 
         // Select (camera view), top area but clear of the radar (top-left,
         // see RADAR_LEFT/TOP/WIDTH/HEIGHT in Radar.h -- roughly the left 21%
@@ -484,28 +544,41 @@ public class TouchControlsView extends View {
         float camR = baseRadius * 0.32f;
         float camCx = Math.max(areaLeft + margin + camR, areaLeft + (areaRight - areaLeft) * 0.24f);
         placeCircle(BTN_SELECT, camCx, areaTop + margin + camR, camR);
-        b(BTN_SELECT).label = "VISTA";
+        b(BTN_SELECT).label = "TAMPILAN";
         b(BTN_SELECT).icon = icCamera;
 
         // Start (pause), top-right corner.
-        placeRect(BTN_START, areaRight - margin - baseRadius * 0.7f, areaTop + margin, areaRight - margin, areaTop + margin + baseRadius * 0.35f);
+        float startCx = (areaLeft + areaRight) / 2f;
+        placeRect(BTN_START, startCx - baseRadius * 0.35f, areaTop + margin * 0.5f, startCx + baseRadius * 0.35f, areaTop + margin * 0.5f + baseRadius * 0.4f);
         b(BTN_START).label = "≡";
     }
 
     private void layoutVehicle(float margin, float baseRadius) {
-        leftStick.visible = true;  // steering
-        rightStick.visible = true; // camera
+        leftStick.visible = false; // steering is done with the arrow buttons below
+        rightStick.visible = true; // camera (swipe)
 
-        // Big gas/brake pedals, stacked to the right of the right stick area,
-        // large enough to hit reliably without looking.
-        float pedalW = baseRadius * 0.9f;
-        float pedalH = baseRadius * 1.0f;
-        float px = rightStick.center.x - baseRadius * 2.1f;
-        placeRect(BTN_CROSS, px - pedalW / 2, areaBottom - margin - pedalH, px + pedalW / 2, areaBottom - margin);
-        placeRect(BTN_SQUARE, px - pedalW / 2, areaBottom - margin - pedalH * 2.1f, px + pedalW / 2, areaBottom - margin - pedalH * 1.1f);
+        // Steering arrows, bottom left.
+        float steerW = baseRadius * 1.05f;
+        float steerH = baseRadius * 1.25f;
+        float steerGap = margin * 0.6f;
+        float steerLeft = areaLeft + margin;
+        float steerBottom = areaBottom - margin;
+        placeRect(BTN_STEER_LEFT, steerLeft, steerBottom - steerH, steerLeft + steerW, steerBottom);
+        placeRect(BTN_STEER_RIGHT, steerLeft + steerW + steerGap, steerBottom - steerH, steerLeft + 2 * steerW + steerGap, steerBottom);
+        b(BTN_STEER_LEFT).label = "←";
+        b(BTN_STEER_RIGHT).label = "→";
+        b(BTN_STEER_LEFT).icon = icSteerLeft;   // null = plain button with an arrow
+        b(BTN_STEER_RIGHT).icon = icSteerRight;
+
+        // Pedals, bottom right: gas (big) on the far right, brake next to it.
+        float pedalW = baseRadius * 1.05f;
+        float pedalH = baseRadius * 1.5f;
+        float gasRight = areaRight - margin;
+        placeRect(BTN_CROSS, gasRight - pedalW, areaBottom - margin - pedalH, gasRight, areaBottom - margin);
+        placeRect(BTN_SQUARE, gasRight - 2 * pedalW - steerGap, areaBottom - margin - pedalH * 0.8f, gasRight - pedalW - steerGap, areaBottom - margin);
         b(BTN_CROSS).label = "GAS";
         b(BTN_CROSS).icon = icAccelerate;
-        b(BTN_SQUARE).label = "FRENO";
+        b(BTN_SQUARE).label = "REM";
         b(BTN_SQUARE).icon = icBrake;
 
         float btnR = baseRadius * 0.32f;
@@ -513,9 +586,9 @@ public class TouchControlsView extends View {
         float faceCy = rightStick.center.y - baseRadius * 2.1f;
         placeCircle(BTN_TRIANGLE, faceCx, faceCy - btnR * 1.6f, btnR);
         placeCircle(BTN_CIRCLE, faceCx, faceCy + btnR * 1.6f, btnR);
-        b(BTN_TRIANGLE).label = "SALIR";
+        b(BTN_TRIANGLE).label = "TURUN";
         b(BTN_TRIANGLE).icon = icExitVehicle;
-        b(BTN_CIRCLE).label = "DISPARAR";
+        b(BTN_CIRCLE).label = "TEMBAK";
         b(BTN_CIRCLE).icon = icShoot;
 
         float shR = baseRadius * 0.3f;
@@ -524,7 +597,7 @@ public class TouchControlsView extends View {
         placeCircle(BTN_R1, leftStick.center.x + shR * 1.2f, rowY, shR);
         b(BTN_L1).label = "RADIO";
         b(BTN_L1).icon = icRadio;
-        b(BTN_R1).label = "FRENO\nMANO";
+        b(BTN_R1).label = "REM\nTANGAN";
         b(BTN_R1).icon = icHandbrake;
 
         // Drive-by (L2/R2 -- CPad::GetLookLeft()/GetLookRight(), read
@@ -535,11 +608,11 @@ public class TouchControlsView extends View {
         float shGap = shR * 2.5f;
         placeCircle(BTN_L2, leftStick.center.x - shGap * 1.5f, rowY, shR);
         placeCircle(BTN_R2, leftStick.center.x + shGap * 1.5f, rowY, shR);
-        b(BTN_L2).label = "DISPARAR\nIZQ.";
-        b(BTN_R2).label = "DISPARAR\nDER.";
+        b(BTN_L2).label = "TEMBAK\nKIRI";
+        b(BTN_R2).label = "TEMBAK\nKANAN";
 
         placeCircle(BTN_L3, leftStick.center.x, rowY - shR * 2.2f, shR);
-        b(BTN_L3).label = "BOCINA";
+        b(BTN_L3).label = "KLAKSON";
         b(BTN_L3).icon = icHorn;
 
         // Sub-missions (R3 -- also CPad::GetLookBehindForPed()'s button on
@@ -550,18 +623,19 @@ public class TouchControlsView extends View {
         // (needed for 100%). Was only ever placed on foot, never here, so
         // there was no way to start any of them by touch.
         placeCircle(BTN_R3, faceCx, faceCy - btnR * 1.6f - shR * 2.2f, shR);
-        b(BTN_R3).label = "MISIÓN\nEXTRA";
+        b(BTN_R3).label = "MISI\nEXTRA";
 
         float camR = baseRadius * 0.32f;
         float camCx = Math.max(areaLeft + margin + camR, areaLeft + (areaRight - areaLeft) * 0.24f);
         placeCircle(BTN_SELECT, camCx, areaTop + margin + camR, camR);
-        b(BTN_SELECT).label = "VISTA";
+        b(BTN_SELECT).label = "TAMPILAN";
         b(BTN_SELECT).icon = icCamera;
 
         // Start (pause) -- was never placed in this context at all, so there
         // was simply no way to pause while driving. Same top-right spot as
         // on foot.
-        placeRect(BTN_START, areaRight - margin - baseRadius * 0.7f, areaTop + margin, areaRight - margin, areaTop + margin + baseRadius * 0.35f);
+        float startCx = (areaLeft + areaRight) / 2f;
+        placeRect(BTN_START, startCx - baseRadius * 0.35f, areaTop + margin * 0.5f, startCx + baseRadius * 0.35f, areaTop + margin * 0.5f + baseRadius * 0.4f);
         b(BTN_START).label = "≡";
     }
 
@@ -745,7 +819,7 @@ public class TouchControlsView extends View {
         fillPaint.setAlpha(editMode ? 160 : 90);
         canvas.drawRoundRect(editToggleRect, 10f, 10f, fillPaint);
         canvas.drawRoundRect(editToggleRect, 10f, 10f, strokePaint);
-        drawFittedLabel(canvas, editMode ? "LISTO" : "⚙", editToggleRect.centerX(), editToggleRect.centerY(),
+        drawFittedLabel(canvas, editMode ? "SELESAI" : "⚙", editToggleRect.centerX(), editToggleRect.centerY(),
                 editToggleRect.width() - 8f, baseLabelSize * 0.8f);
 
         if (!editMode) return;
@@ -801,6 +875,8 @@ public class TouchControlsView extends View {
 
     private void drawStick(Canvas canvas, Stick s) {
         boolean active = s.pointerId != -1;
+        // In swipe mode the whole right side of the screen is the camera pad, so there is no resting circle to show.
+        if (LOOK_SWIPE_MODE && s.isLookPad && !active) return;
         // A look pad's base "appears" where the drag started while active,
         // instead of always sitting at its resting spot -- that resting
         // circle is just a hint of where to put your thumb.
@@ -959,7 +1035,11 @@ public class TouchControlsView extends View {
         if (leftStick.pointerId == pointerId) {
             updateStick(leftStick, x, y);
         } else if (rightStick.pointerId == pointerId) {
-            updateStick(rightStick, x, y);
+            if (rightStick.isLookPad && LOOK_SWIPE_MODE) {
+                updateLookSwipe(x, y);
+            } else {
+                updateStick(rightStick, x, y);
+            }
         } else if (menuMousePointerId == pointerId) {
             nativeSetMenuMouse(x, y, true);
         }
@@ -1018,6 +1098,13 @@ public class TouchControlsView extends View {
 
     private void setPressed(Button btn, boolean pressed) {
         btn.pressed = pressed;
+        if (btn.id == BTN_STEER_LEFT || btn.id == BTN_STEER_RIGHT) {
+            float x = 0f;
+            if (b(BTN_STEER_LEFT).pressed) x -= STEER_STRENGTH;
+            if (b(BTN_STEER_RIGHT).pressed) x += STEER_STRENGTH;
+            nativeSetStick(STICK_LEFT, x, 0f);
+            return;
+        }
         nativeSetButton(btn.id, pressed);
     }
 
@@ -1035,7 +1122,36 @@ public class TouchControlsView extends View {
     private void beginLookPad(Stick s, float x, float y) {
         s.dragOrigin.set(x, y);
         s.knob.set(x, y);
+        lookLastX = x;
+        lookLastY = y;
+        lookLastTime = SystemClock.uptimeMillis();
+        lookSmoothX = 0f;
+        lookSmoothY = 0f;
         nativeSetStick(s.id, 0f, 0f);
+    }
+
+    private static float clamp1(float v) {
+        return Math.max(-1f, Math.min(1f, v));
+    }
+
+    /** Swipe mode: the camera turns with the finger's speed and stops when the finger stops. */
+    private void updateLookSwipe(float x, float y) {
+        long now = SystemClock.uptimeMillis();
+        float dt = Math.max(1L, now - lookLastTime);
+        float vx = (x - lookLastX) / dt; // pixels per millisecond
+        float vy = (y - lookLastY) / dt;
+        lookLastX = x;
+        lookLastY = y;
+        lookLastTime = now;
+
+        lookSmoothX = lookSmoothX * 0.4f + clamp1(vx * LOOK_SWIPE_GAIN) * 0.6f;
+        lookSmoothY = lookSmoothY * 0.4f + clamp1(vy * LOOK_SWIPE_GAIN) * 0.6f;
+        rightStick.knob.set(rightStick.dragOrigin.x + lookSmoothX * rightStick.baseRadius,
+                rightStick.dragOrigin.y + lookSmoothY * rightStick.baseRadius);
+        nativeSetStick(STICK_RIGHT, lookSmoothX, lookSmoothY);
+
+        lookIdleHandler.removeCallbacks(lookIdle);
+        lookIdleHandler.postDelayed(lookIdle, 60);
     }
 
     private void updateStick(Stick s, float x, float y) {
